@@ -141,6 +141,7 @@ Guidelines for modifications:
 * Johnson Sun
 * Juana Du
 * Kai Pei
+* Kaimeng Jiang
 * Kaixi Bao
 * Kourosh Darvish
 * Kousheek Chakraborty
@@ -182,6 +183,7 @@ Guidelines for modifications:
 * Ori Gadot
 * Oyindamola Omotuyi
 * Özhan Özen
+* Pablo de Heras Ciechomski
 * Patrick Yin
 * Patrick-SCH03
 * Paul Reeves
@@ -224,6 +226,7 @@ Guidelines for modifications:
 * Stefan Van de Mosselaer
 * Stephan Pleines
 * Sujal
+* Sylvester Kaczmarek
 * Tiffany Chen
 * Trushant Adeshara
 * Tsz Ki GAO

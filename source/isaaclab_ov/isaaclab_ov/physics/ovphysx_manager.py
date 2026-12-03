@@ -18,9 +18,9 @@ import logging
 import math
 import os
 import stat
+import weakref
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -242,13 +242,9 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
                 tensor_types=[tensor_type],
                 eager=True,
             )
-            by_path = {path: entry for entry in entries for path in (entry.root_path, entry.sim_mesh_path)}
-            ordered = [by_path[path] for path in view.prim_paths]
-            if sorted(entry.root_path for entry in ordered) != sorted(entry.root_path for entry in entries):
-                raise RuntimeError("OVPhysX deformable binding does not cover the declared clone-plan entries.")
             if tuple(view.binding_for(tensor_type).shape) != (len(entries), count, 3):
                 raise RuntimeError("OVPhysX deformable node counts disagree with the clone plan.")
-            native_entries.extend(ordered)
+            native_entries.extend(entries)
             views.append((view, tensor_type, count))
 
         if not views:
@@ -311,11 +307,58 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
         return self._transforms.data
 
 
+def _read_ovd_recording_capability() -> bool:
+    try:
+        value = ovphysx.get_global_config(ovphysx.GlobalConfigKey.OVD_RECORDING_CAPABLE)
+    except (AttributeError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            "Cannot read ovd_recording_capable from OVPhysX. "
+            "Check that the installed ovphysx version matches the pin in Isaac Lab's pyproject.toml."
+        ) from exc
+    if not isinstance(value, bool):
+        raise RuntimeError(
+            f"OVPhysX returned {value!r} for ovd_recording_capable. "
+            "Check that the installed ovphysx version matches the pin in Isaac Lab's pyproject.toml."
+        )
+    return value
+
+
+def _ovd_recording_capability_conflict(requested: bool, configured: bool) -> str:
+    return (
+        f"OVPhysX ovd_recording_capable={requested} conflicts with the process configuration ({configured}). "
+        "Set ovd_recording_capable to match it, close all native owners and complete runtime shutdown, "
+        "or start a new process with the desired value."
+    )
+
+
+def _configure_ovd_recording_capability(requested: bool) -> None:
+    configured = _read_ovd_recording_capability()
+    if configured == requested:
+        return
+    try:
+        ovphysx.set_global_config(ovphysx.GlobalConfigKey.OVD_RECORDING_CAPABLE, requested)
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Cannot set ovd_recording_capable on OVPhysX. "
+            "Check that the installed ovphysx version matches the pin in Isaac Lab's pyproject.toml."
+        ) from exc
+    except RuntimeError as exc:
+        # The Python SDK exposes the frozen startup key as a RuntimeError without a status field.
+        if str(exc) != "Startup-only process-global configuration cannot change after instance creation":
+            raise
+        raise RuntimeError(_ovd_recording_capability_conflict(requested, configured)) from exc
+
+
 class OvPhysxBackend:
     """Own the native OVPhysX runtime and either own or borrow its stage."""
 
     def __init__(self, cfg: OvPhysxBackendCfg, *, scene: OvstageBackend | None = None):
+        requested = cfg.ovd_recording_capable
+        if requested is not None and not isinstance(requested, bool):
+            raise TypeError("ovd_recording_capable must be a bool or None.")
         ovphysx.bootstrap()
+        if requested is not None:
+            _configure_ovd_recording_capability(requested)
         is_gpu = cfg.device.startswith("cuda:")
         cache_dir = cfg.cooked_collider_cache_dir
         if cache_dir == DEFAULT_COOKED_COLLIDER_CACHE_DIR:
@@ -331,12 +374,28 @@ class OvPhysxBackend:
             carbonite_overrides.update({"/physics/suppressReadback": True, "/physics/suppressFabricUpdate": True})
         # CPU scenes select CPU dynamics through their scene attributes (see _set_scene_dynamics_device).
         # OVPhysX's process-wide CPU-only mode is irreversible and would block later CUDA scenes.
-        self.physx = ovphysx.PhysX(
+        physx = ovphysx.PhysX(
             config=ovphysx.PhysXConfig(
                 num_threads=8, cooked_collider_cache_dir=cache_dir, carbonite_overrides=carbonite_overrides
             ),
             active_cuda_gpus=cfg.device.removeprefix("cuda:") if is_gpu else None,
         )
+        try:
+            # Another native owner may have selected the configuration before construction completed.
+            if requested is not None:
+                configured = _read_ovd_recording_capability()
+                if configured != requested:
+                    raise RuntimeError(_ovd_recording_capability_conflict(requested, configured))
+        except Exception as startup_error:
+            try:
+                physx.destroy()
+            except Exception as cleanup_error:
+                startup_error.add_note(
+                    "OVPhysX could not confirm candidate cleanup. If native ownership remains, start a new process."
+                )
+                raise startup_error from cleanup_error
+            raise
+        self.physx = physx
         self.scene = scene
         self.owns_scene = scene is None
         self.stage: Any = None
@@ -415,16 +474,6 @@ class OvPhysxBackend:
                 self.stage = None
 
 
-class _OvPhysxEvent(Enum):
-    """Internal binding phase after native cloning and before render expansion.
-
-    It also initializes late consumers on ordinary resets, independently of MODEL_INIT's
-    construction callbacks, which run only during warmup or rebuild.
-    """
-
-    BINDINGS_READY = "ovphysx_bindings_ready"
-
-
 class OvPhysxManager(PhysicsManager):
     """Manages an ovphysx-backed physics simulation lifecycle.
 
@@ -437,6 +486,7 @@ class OvPhysxManager(PhysicsManager):
 
     def __init__(self, cfg: OvPhysxCfg):
         super().__init__(cfg)
+        self._physics_consumers: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
         self._cfg: OvPhysxCfg = cfg
         self.backend: OvPhysxBackend | None = None
         """Native resource borrowed from the context registry after warmup."""
@@ -455,24 +505,6 @@ class OvPhysxManager(PhysicsManager):
 
     backend_name = "ovphysx"
     clone_context_type = OvPhysxReplicateContext
-
-    binding_init_event = _OvPhysxEvent.BINDINGS_READY
-    """Binding phase before render cloning and public readiness when a shared stage is borrowed.
-
-    Otherwise, its subscribers run with PHYSICS_READY subscribers in callback priority order.
-    """
-
-    def dispatch_event(self, event: PhysicsEvent, payload: Any = None) -> None:
-        """Resolve binding readiness using the stage ownership selected after callback registration.
-
-        Args:
-            event: Lifecycle event to dispatch.
-            payload: Optional data to pass to callbacks.
-        """
-        if event == PhysicsEvent.PHYSICS_READY and (self.backend is None or self.backend.owns_scene):
-            self._dispatch_events((self.binding_init_event, event), payload)
-        else:
-            super().dispatch_event(event, payload)
 
     def get_dt(self) -> float:
         """Get the physics timestep. Alias for get_physics_dt()."""
@@ -568,6 +600,22 @@ class OvPhysxManager(PhysicsManager):
         self._scene_data_backend = OvPhysxSceneDataBackend(self)
         self.kinematics_dirty = False
 
+    def _register_physics_consumer(self, consumer: Any) -> None:
+        """Track native consumers in registration order without retaining their lifetime."""
+        self._physics_consumers[consumer._initialize_handle.id] = consumer
+
+    def _initialize_physics_consumers(self) -> None:
+        """Prepare borrowed-stage consumers before render copies and public readiness.
+
+        Normal readiness subscriptions remain installed for owned stages. Initialization
+        is idempotent, so their later invocation on borrowed stages does no further work.
+        Looking up the live subscription also honors explicit callback deregistration.
+        """
+        for callback_id in list(self._physics_consumers):
+            registration = self._callbacks.get(callback_id)
+            if registration is not None:
+                registration[1]({})
+
     def reset(self, soft: bool = False) -> None:
         """Reset physics simulation.
 
@@ -587,8 +635,7 @@ class OvPhysxManager(PhysicsManager):
                     self.dispatch_event(PhysicsEvent.STOP, payload={})
                 self._warmup_and_load()
             elif not self.backend.owns_scene:
-                # Consumers added since the previous reset still need their binding callback.
-                self.dispatch_event(self.binding_init_event, payload={})
+                self._initialize_physics_consumers()
             self.dispatch_event(PhysicsEvent.PHYSICS_READY, payload={})
         self.kinematics_dirty = True
         self._scene_data_backend.transforms_timestamp += 1
@@ -791,6 +838,7 @@ class OvPhysxManager(PhysicsManager):
             OvPhysxBackendCfg(
                 device=self._device,
                 cooked_collider_cache_dir=self._cfg.cooked_collider_cache_dir,
+                ovd_recording_capable=self._cfg.ovd_recording_capable,
             ),
             scene=shared_scene,
         )
@@ -814,7 +862,7 @@ class OvPhysxManager(PhysicsManager):
 
         self.dispatch_event(PhysicsEvent.MODEL_INIT, payload={})
         if not self.backend.owns_scene:
-            self.dispatch_event(self.binding_init_event, payload={})
+            self._initialize_physics_consumers()
         if shared_scene is not None and shared_scene.render_copies_pending:
             # Acquire publication bindings while the stage still contains only originals.
             # Complete the reserved ordinal before public callbacks can author gravity or cameras.
