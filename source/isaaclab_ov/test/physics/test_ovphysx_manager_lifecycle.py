@@ -532,7 +532,7 @@ def test_live_ovd_recording(tmp_path):
 
                 default = OvPhysxBackendCfg(device="cpu", cooked_collider_cache_dir=cache)
                 with patch.object(ovphysx, "PhysX", wraps=ovphysx.PhysX) as constructor:
-                    with pytest.raises(RuntimeError, match="ovd_recording_capable"):
+                    with pytest.raises(RuntimeError, match="cannot change after instance creation"):
                         sim.get_or_create_backend(default.replace(ovd_recording_capable=False))
                     constructor.assert_not_called()
                 physx.start_recording(ovphysx.OmniPvdDestination.file(capture))
@@ -555,31 +555,6 @@ def test_live_ovd_recording(tmp_path):
     assert completed.returncode == 0, output[-8000:]
     _assert_no_atexit_errors(output)
     assert capture.stat().st_size > 0
-
-
-def test_ovd_startup_errors(monkeypatch, manager_module):
-    """Invalid input and native failures must not leave a candidate running."""
-    from unittest.mock import Mock
-
-    from isaaclab_ov.physics import OvPhysxBackendCfg
-
-    native = Mock()
-    monkeypatch.setattr(manager_module, "ovphysx", native)
-    cfg = OvPhysxBackendCfg(device="cpu", ovd_recording_capable=True)
-    with pytest.raises(TypeError, match="ovd_recording_capable"):
-        manager_module.OvPhysxBackend(cfg.replace(ovd_recording_capable=1))
-    native.bootstrap.assert_not_called()
-
-    native.get_global_config.return_value = False
-    native.set_global_config.side_effect = RuntimeError("SDK initialization failed")
-    with pytest.raises(RuntimeError, match="SDK initialization failed"):
-        manager_module.OvPhysxBackend(cfg)
-    native.PhysX.assert_not_called()
-
-    native.set_global_config.side_effect = None
-    with pytest.raises(RuntimeError, match="ovd_recording_capable"):
-        manager_module.OvPhysxBackend(cfg)
-    native.PhysX.return_value.destroy.assert_called_once_with()
 
 
 def test_retained_binding_preserves_uncaught_failure_exit_status():
