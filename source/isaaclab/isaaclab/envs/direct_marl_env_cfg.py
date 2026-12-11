@@ -80,6 +80,9 @@ class DirectMARLEnvCfg:
         wrappers to determine what type of done signal to send to the corresponding learning agent.
     """
 
+    num_rerenders_on_reset: int = 0
+    """Number of RTX renders after reset state is forwarded, before observations. Defaults to zero."""
+
     compute_final_obs: bool = False
     """Whether to capture the per-agent terminal observation before a Same-Step autoreset and expose it.
 
@@ -92,15 +95,6 @@ class DirectMARLEnvCfg:
 
     Defaults to False, which preserves the previous behavior: no terminal observation is captured,
     ``extras[agent]["final_obs"]`` is not populated, and the extra observation computation is skipped.
-    """
-
-    final_obs_every_step: bool = False
-    """Whether to capture physical successor observations on every step. Defaults to False.
-
-    Capture precedes resets and interval events, even when :attr:`compute_final_obs` is False.
-    Every row of ``extras[agent]["final_obs"]`` is valid when ``extras[agent]["final_obs_every_step"]``
-    is True. Public resets clear both entries. Observation computation must support an
-    additional read without advancing history or other task state.
     """
 
     episode_length_s: float = MISSING

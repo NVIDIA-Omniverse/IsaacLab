@@ -103,6 +103,7 @@ The following modules are available in the ``isaaclab_fovi`` extension:
 .. autosummary::
    :toctree: lab_fovi
 
+   assets
    mdp
    sensors
 
@@ -149,12 +150,6 @@ The following modules are available in the ``isaaclab_isaacsim`` extension:
    physics
    renderers
    sensors
-
-.. toctree::
-   :hidden:
-
-   lab_isaacsim/isaaclab_isaacsim.sim.schemas
-   lab_isaacsim/isaaclab_isaacsim.sim.spawners
 
 isaaclab_newton extension
 -------------------------
@@ -210,6 +205,12 @@ The following modules are available in the ``isaaclab_ov`` extension:
    physics
    renderers
    sim.views
+
+.. toctree::
+   :hidden:
+
+   lab_ov/isaaclab_ov.sim.schemas
+   lab_ov/isaaclab_ov.sim.spawners
 
 isaaclab_assets extension
 -------------------------

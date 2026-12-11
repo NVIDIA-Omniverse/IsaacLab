@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""World-frame lidar hits drawn by the Newton GL, Viser, and Kit visualizers."""
+"""World-frame lidar hits drawn by the Newton GL and Viser visualizers."""
 
 from __future__ import annotations
 
@@ -16,15 +16,14 @@ import torch
 import warp as wp
 from isaaclab_visualizers.lidar_points import (
     collect_lidar_hits,
-    frame_environments,
-    frame_visualizer_closeup,
     lidar_world_points,
     log_lidar_hits,
+    sync_lidar_hits,
 )
 
 from isaaclab.test.utils import DeviceScope, test_devices
 
-pytestmark = [pytest.mark.kitless, pytest.mark.ov]
+pytestmark = pytest.mark.ov
 
 
 def _sensor(points: torch.Tensor, valid: torch.Tensor, frame: str, position=None, rotation=None, *, is_global=False):
@@ -86,8 +85,8 @@ def _world_lidar(points: torch.Tensor, valid: torch.Tensor):
     return _Lidar()
 
 
-def test_collect_lidar_hits_returns_lidar_clouds_on_the_interval():
-    """Only lidar sensors are returned, and only on every tenth step."""
+def _lidar_sim():
+    """Simulation stand-in with one hit lidar, one empty lidar, and a non-lidar sensor."""
     scene = SimpleNamespace(
         sensors={
             "range": _world_lidar(torch.tensor([[[1.0, 2.0, 3.0]]]), torch.tensor([[True]])),
@@ -97,10 +96,12 @@ def test_collect_lidar_hits_returns_lidar_clouds_on_the_interval():
             "camera": object(),
         }
     )
-    sim = SimpleNamespace(get_scene_data_provider=lambda: SimpleNamespace(get_interactive_scene=lambda: scene))
+    return SimpleNamespace(get_scene_data_provider=lambda: SimpleNamespace(get_interactive_scene=lambda: scene))
 
-    assert collect_lidar_hits(sim, [0], 9) is None
-    hits = collect_lidar_hits(sim, [0], 10)
+
+def test_collect_lidar_hits_returns_lidar_clouds():
+    """Only lidar sensors are returned, including an empty cloud so a viewer can hide the last batch."""
+    hits = collect_lidar_hits(_lidar_sim(), [0])
     assert [name for name, _ in hits] == ["range", "empty"]
     np.testing.assert_allclose(hits[0][1], [[1.0, 2.0, 3.0]])
     assert hits[1][1].shape == (0, 3)
@@ -114,42 +115,8 @@ def test_collect_lidar_hits_draws_every_environment_without_a_subset():
     )
     scene = SimpleNamespace(sensors={"lidar": sensor})
     sim = SimpleNamespace(get_scene_data_provider=lambda: SimpleNamespace(get_interactive_scene=lambda: scene))
-    hits = collect_lidar_hits(sim, None, 10)
+    hits = collect_lidar_hits(sim, None)
     np.testing.assert_allclose(hits[0][1], [[70.0, -70.0, 1.0], [10.0, -10.0, 2.0]])
-
-
-def test_frame_environments_fits_every_origin_and_keeps_a_single_cart_closeup():
-    """Several environments pull the camera back. One environment at the look target stays close."""
-    origins = np.array([[70.0, -70.0, 0.0], [10.0, -10.0, 0.0]], dtype=np.float32)
-    eye, lookat = frame_environments((3.0, -3.0, 2.5), (0.0, 0.0, 1.0), origins)
-    assert lookat == (40.0, -40.0, 1.0)
-    distance = np.linalg.norm(np.subtract(eye, lookat))
-    radius = np.linalg.norm(origins - np.array(lookat), axis=1).max()
-    assert radius <= distance * math.tan(math.radians(30.0)) + 1e-3
-    single = frame_environments((3.0, -3.0, 2.5), (0.0, 0.0, 1.0), [[0.0, 0.0, 0.0]])
-    np.testing.assert_allclose(single[0], (3.0, -3.0, 2.5))
-    np.testing.assert_allclose(single[1], (0.0, 0.0, 1.0))
-
-
-def test_frame_visualizer_closeup_keeps_an_explicit_camera_angle():
-    """The default view pulls back. A camera aimed elsewhere keeps that eye and look target."""
-    from isaaclab.visualizers.visualizer_cfg import PerspectiveCameraCfg
-
-    default = PerspectiveCameraCfg(eye=(3.0, -3.0, 2.5), lookat=(0.0, 0.0, 1.0))
-    side = PerspectiveCameraCfg(eye=(8.0, 0.0, 2.0), lookat=(0.0, 1.0, 0.5))
-    origins = torch.tensor([[70.0, -70.0, 0.0], [10.0, -10.0, 0.0]])
-    scene = SimpleNamespace(env_origins=origins)
-    cfg = SimpleNamespace(eye=default.eye, lookat=default.lookat)
-    visualizer = SimpleNamespace(
-        _env_ids=None,
-        cfg=cfg,
-        _image_views=[SimpleNamespace(cfg=SimpleNamespace(source=side))],
-        _sim=SimpleNamespace(get_scene_data_provider=lambda: SimpleNamespace(get_interactive_scene=lambda: scene)),
-    )
-    frame_visualizer_closeup(visualizer, [default, side])
-    assert cfg.lookat == (40.0, -40.0, 1.0)
-    assert default.eye == cfg.eye and default.lookat == cfg.lookat
-    assert side.eye == (8.0, 0.0, 2.0) and side.lookat == (0.0, 1.0, 0.5)
 
 
 class _RecordingViewer:
@@ -169,6 +136,25 @@ class _ViewerGL(_RecordingViewer):
 
 class _ViewerViser(_RecordingViewer):
     """Name matches the Viser viewer, which copies the batch on the CPU."""
+
+
+def test_sync_lidar_hits_hides_previous_clouds_until_enabled():
+    """A disabled overlay hides the last batch without reading the scene. Enabling uploads lidar hits."""
+    viewer = _ViewerViser("cpu")
+    assert sync_lidar_hits(None, [0], viewer, False, []) == []
+    assert viewer.batches == []
+
+    assert sync_lidar_hits(None, [0], viewer, False, ["range"]) == []
+    name, cloud, _, _ = viewer.batches[0]
+    assert name == "lidar/range"
+    assert cloud is None
+
+    names = sync_lidar_hits(_lidar_sim(), [0], viewer, True, [])
+    assert names == ["range", "empty"]
+    uploaded = [batch[0] for batch in viewer.batches[1:]]
+    assert uploaded == ["lidar/range", "lidar/empty"]
+    np.testing.assert_allclose(viewer.batches[1][1].numpy(), [[1.0, 2.0, 3.0]])
+    assert viewer.batches[2][1] is None
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))

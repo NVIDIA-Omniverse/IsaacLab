@@ -19,6 +19,7 @@ import torch
 import warp as wp
 from newton import JointTargetMode, JointType, ModelFlags
 from newton.selection import ArticulationView
+from newton.solvers import SolverBase
 from prettytable import PrettyTable
 
 from pxr import UsdPhysics
@@ -160,7 +161,7 @@ class Articulation(BaseArticulation):
         super().__init__(cfg)
 
         if cfg.enable_joint_wrench:
-            self._backend_manager.request_extended_state_attribute("body_parent_f")
+            self._backend_manager.request_solver_observables(SolverBase.ObservableKind.BODY_PARENT_F, owner=self)
 
         sim_ctx = SimulationContext.instance()
         self._sim_cfg = sim_ctx.cfg if sim_ctx is not None else None
@@ -1505,6 +1506,7 @@ class Articulation(BaseArticulation):
         value_name: str,
         user_buffer: wp.array2d(dtype=wp.float32),
         backend_buffer: wp.array2d(dtype=wp.float32),
+        model_flags: ModelFlags = ModelFlags.JOINT_DOF_PROPERTIES,
         joint_ids: Sequence[int] | torch.Tensor | wp.array | None = None,
         env_ids: Sequence[int] | torch.Tensor | wp.array | None = None,
     ) -> None:
@@ -1532,7 +1534,7 @@ class Articulation(BaseArticulation):
             device=self.device,
         )
 
-        self._backend_manager.add_model_change(ModelFlags.JOINT_DOF_PROPERTIES)
+        self._backend_manager.add_model_change(model_flags)
 
     def _write_joint_float_property_to_sim_mask(
         self,
@@ -1541,6 +1543,7 @@ class Articulation(BaseArticulation):
         value_name: str,
         user_buffer: wp.array2d(dtype=wp.float32),
         backend_buffer: wp.array2d(dtype=wp.float32),
+        model_flags: ModelFlags = ModelFlags.JOINT_DOF_PROPERTIES,
         joint_mask: wp.array | None = None,
         env_mask: wp.array | None = None,
     ) -> None:
@@ -1567,7 +1570,7 @@ class Articulation(BaseArticulation):
             device=self.device,
         )
 
-        self._backend_manager.add_model_change(ModelFlags.JOINT_DOF_PROPERTIES)
+        self._backend_manager.add_model_change(model_flags)
 
     def write_joint_stiffness_to_sim_index(
         self,
@@ -1936,6 +1939,7 @@ class Articulation(BaseArticulation):
             value_name="limits",
             user_buffer=self.data._joint_effort_limits_user,
             backend_buffer=self.data._sim_bind_joint_effort_limits_sim,
+            model_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             joint_ids=joint_ids,
             env_ids=env_ids,
         )
@@ -1969,6 +1973,7 @@ class Articulation(BaseArticulation):
             value_name="limits",
             user_buffer=self.data._joint_effort_limits_user,
             backend_buffer=self.data._sim_bind_joint_effort_limits_sim,
+            model_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             joint_mask=joint_mask,
             env_mask=env_mask,
         )
@@ -3269,6 +3274,7 @@ class Articulation(BaseArticulation):
 
         # container for data access
         self._data = ArticulationData(self.root_view, self.device, backend_manager=self._backend_manager)
+        self._backend_manager.register_solver_init_callback(self._data._bind_solver)
 
         # create buffers
         self._create_buffers()
@@ -3414,9 +3420,6 @@ class Articulation(BaseArticulation):
         # call parent
         super()._invalidate_initialize_callback(event)
         self._root_view = None
-
-        if self.cfg.enable_joint_wrench:
-            self._backend_manager.request_extended_state_attribute("body_parent_f")
 
     """
     Internal helpers -- Actuators.

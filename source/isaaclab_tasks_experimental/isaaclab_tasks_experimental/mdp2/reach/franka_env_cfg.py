@@ -9,8 +9,8 @@ import math
 
 from isaaclab_experimental import mdp2
 from isaaclab_experimental.mdp2 import mdp
-from isaaclab_isaacsim.sim.schemas import PhysxRigidBodyCfg
 from isaaclab_newton.sim.schemas import MujocoRigidBodyCfg
+from isaaclab_ov.sim.schemas import PhysxRigidBodyCfg
 
 from isaaclab.utils import configclass, replace
 
@@ -71,10 +71,10 @@ FRANKA_TASK = replace(
     },
     quantities={
         "position_error": mdp2.Quantity(
-            mdp.position_command_error, inputs={**pose_tracking, "body_ids": robot.bodies("panda_hand")}, log=True
+            mdp.position_command_error, inputs={**pose_tracking, "body_ids": robot.bodies("panda_hand")}, record=True
         ),
         "orientation_error": mdp2.Quantity(
-            mdp.orientation_command_error, inputs={**pose_tracking, "body_ids": robot.bodies("panda_hand")}, log=True
+            mdp.orientation_command_error, inputs={**pose_tracking, "body_ids": robot.bodies("panda_hand")}, record=True
         ),
     },
     rewards={
